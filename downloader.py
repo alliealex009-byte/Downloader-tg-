@@ -1,5 +1,4 @@
 import asyncio
-import itertools
 import json
 import re
 import shutil
@@ -8,22 +7,27 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import yt_dlp
 
 from config import (
     DOWNLOAD_DIR,
     FACEBOOK_MAX_SECONDS,
-    PROXY_LIST,
+    OTHER_PLATFORMS_MAX_HEIGHT,
+    YOUTUBE_COOKIES_PATH,
+    YOUTUBE_MAX_HEIGHT,
     YOUTUBE_SHORTS_MAX_SECONDS,
 )
+from storage import get_setting, list_proxies, mark_proxy_ok, record_proxy_fail
+
+ProgressCallback = Callable[[str, int, int, float], None]
 
 PLATFORM_PATTERNS = {
     "instagram": re.compile(
         r"https?://(?:www\.|m\.)?instagram\.com/(?:reel|reels|p|tv)/[A-Za-z0-9_-]+",
         re.IGNORECASE,
     ),
-    # YouTube SHORTS ONLY (explicitly blocks watch?v= and regular long videos)
     "youtube": re.compile(
         r"https?://(?:www\.|m\.)?youtube\.com/shorts/[A-Za-z0-9_-]{6,}",
         re.IGNORECASE,
@@ -37,7 +41,7 @@ PLATFORM_PATTERNS = {
         re.IGNORECASE,
     ),
     "snapchat": re.compile(
-        r"https?://(?:www\.|t\.)?snapchat\.com/(?:spotlight|o|p|t)/[A-Za-z0-9_/-]+",
+        r"https?://(?:(?:www\.|t\.|story\.)?snapchat\.com/(?:spotlight|o|p|t|add|s)/[A-Za-z0-9_/?=&.-]+|t\.snapchat\.com/[A-Za-z0-9_-]+)",
         re.IGNORECASE,
     ),
 }
@@ -49,7 +53,7 @@ REGULAR_YOUTUBE_RE = re.compile(
 
 ANY_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
-_proxy_cycle = itertools.cycle(PROXY_LIST) if PROXY_LIST else None
+_rr_index = 0
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -107,14 +111,52 @@ def validate_platform_url(url: str, expected_platform: str) -> bool:
     return bool(pattern and pattern.search(url))
 
 
-def _next_proxy() -> Optional[str]:
-    if _proxy_cycle is None:
-        return None
-    return next(_proxy_cycle)
+def normalize_cache_key(url: str, platform: str) -> str:
+    """
+    Canonicalizes URLs so identical videos with different share/tracking params
+    hit the 72-hour cache reliably.
+    """
+    if platform == "instagram":
+        m = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
+        if m:
+            return f"instagram:{m.group(1)}"
+    elif platform == "youtube":
+        m = re.search(r"youtube\.com/shorts/([A-Za-z0-9_-]{6,})", url, re.IGNORECASE)
+        if m:
+            return f"youtube:{m.group(1)}"
+    elif platform == "pinterest":
+        m = re.search(r"pinterest\.[a-z.]+/pin/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
+        if m:
+            return f"pinterest:{m.group(1)}"
+
+    p = urlparse(url.strip())
+    keep_keys = {"v", "id"}
+    clean_query = urlencode(sorted((k, v) for k, v in parse_qsl(p.query) if k.lower() in keep_keys))
+    host = (p.netloc or "").lower().removeprefix("www.").removeprefix("m.")
+    path = (p.path or "").rstrip("/")
+    return f"{platform}:{urlunparse(('https', host, path, '', clean_query, ''))}"
 
 
-def _try_instagram_embed_mp4(url: str, job_dir: Path, max_bytes: int, proxy: Optional[str]) -> Optional[DownloadResult]:
-    """Cookie-free Instagram embed fallback when yt-dlp hits rate walls."""
+async def _pick_proxy_candidates() -> list[Optional[str]]:
+    global _rr_index
+    if (await get_setting("proxies_enabled")) != "1":
+        return [None]
+    proxies = [p["proxy_url"] for p in await list_proxies()]
+    if not proxies:
+        return [None]
+    start = _rr_index % len(proxies)
+    _rr_index += 1
+    rotated = proxies[start:] + proxies[:start]
+    return rotated[:2] + [None]
+
+
+def _try_instagram_embed_mp4(
+    url: str,
+    job_dir: Path,
+    max_bytes: int,
+    proxy: Optional[str],
+    on_progress: Optional[ProgressCallback] = None,
+) -> Optional[DownloadResult]:
     m = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
     if not m:
         return None
@@ -129,11 +171,11 @@ def _try_instagram_embed_mp4(url: str, job_dir: Path, max_bytes: int, proxy: Opt
 
     try:
         with opener.open(req, timeout=15) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+            html_body = resp.read().decode("utf-8", errors="ignore")
     except Exception:
         return None
 
-    vid_match = re.search(r'"video_url"\s*:\s*"([^"]+)"', html)
+    vid_match = re.search(r'"video_url"\s*:\s*"([^"]+)"', html_body)
     if not vid_match:
         return None
 
@@ -145,8 +187,10 @@ def _try_instagram_embed_mp4(url: str, job_dir: Path, max_bytes: int, proxy: Opt
     out_path = job_dir / "video.mp4"
     dl_req = urllib.request.Request(video_url, headers={"User-Agent": DEFAULT_UA})
     total = 0
+    started = time.perf_counter()
     try:
         with urllib.request.urlopen(dl_req, timeout=30) as r, out_path.open("wb") as f:
+            content_len = int(r.headers.get("Content-Length") or 0)
             while True:
                 chunk = r.read(65536)
                 if not chunk:
@@ -156,6 +200,9 @@ def _try_instagram_embed_mp4(url: str, job_dir: Path, max_bytes: int, proxy: Opt
                     out_path.unlink(missing_ok=True)
                     raise FileTooLargeError(f"Video exceeds the {max_bytes // (1024 * 1024)} MB limit.")
                 f.write(chunk)
+                if on_progress:
+                    elapsed = max(0.01, time.perf_counter() - started)
+                    on_progress("downloading", total, content_len, total / elapsed)
     except FileTooLargeError:
         raise
     except Exception:
@@ -178,15 +225,40 @@ def _try_instagram_embed_mp4(url: str, job_dir: Path, max_bytes: int, proxy: Opt
     )
 
 
-def _build_ydl_opts(job_dir: Path, max_mb: int, proxy: Optional[str]) -> dict:
+def _build_ydl_opts(
+    job_dir: Path,
+    max_mb: int,
+    proxy: Optional[str],
+    platform: str,
+    on_progress: Optional[ProgressCallback] = None,
+) -> dict:
     max_bytes = max_mb * 1024 * 1024
+    max_h = YOUTUBE_MAX_HEIGHT if platform == "youtube" else OTHER_PLATFORMS_MAX_HEIGHT
+
+    # Strict resolution cap: <=480p for YouTube, <=720p for other platforms, and <= max_mb
     fmt = (
-        f"bv*[vcodec^=avc1][filesize<={max_mb}M]+ba[acodec^=mp4a]/"
-        f"bv*[filesize<={max_mb}M]+ba/"
-        f"b[filesize<={max_mb}M]/"
-        f"bv*[filesize_approx<={max_mb}M]+ba/"
-        f"b[ext=mp4]/bv*+ba/b"
+        f"bv*[height<={max_h}][vcodec^=avc1][filesize<={max_mb}M]+ba[acodec^=mp4a]/"
+        f"bv*[height<={max_h}][filesize<={max_mb}M]+ba/"
+        f"b[height<={max_h}][filesize<={max_mb}M]/"
+        f"bv*[height<={max_h}][filesize_approx<={max_mb}M]+ba/"
+        f"bv*[height<={max_h}]+ba/"
+        f"b[height<={max_h}]/"
+        f"b[filesize<={max_mb}M]/bv*+ba/b"
     )
+
+    def _hook(d: dict) -> None:
+        if not on_progress:
+            return
+        st = d.get("status")
+        if st == "downloading":
+            downloaded = int(d.get("downloaded_bytes") or 0)
+            total = int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0)
+            speed = float(d.get("speed") or 0.0)
+            on_progress("downloading", downloaded, total, speed)
+        elif st == "finished":
+            total = int(d.get("total_bytes") or d.get("downloaded_bytes") or 0)
+            on_progress("merging", total, total, 0.0)
+
     opts = {
         "format": fmt,
         "outtmpl": str(job_dir / "video.%(ext)s"),
@@ -202,13 +274,22 @@ def _build_ydl_opts(job_dir: Path, max_mb: int, proxy: Optional[str]) -> dict:
         "concurrent_fragment_downloads": 3,
         "geo_bypass": True,
         "http_headers": {"User-Agent": DEFAULT_UA},
+        "progress_hooks": [_hook],
     }
     if proxy:
         opts["proxy"] = proxy
+    if platform == "youtube" and YOUTUBE_COOKIES_PATH.is_file() and YOUTUBE_COOKIES_PATH.stat().st_size > 0:
+        opts["cookiefile"] = str(YOUTUBE_COOKIES_PATH)
     return opts
 
 
-def _sync_download(url: str, platform: str, max_mb: int) -> DownloadResult:
+def _sync_download_once(
+    url: str,
+    platform: str,
+    max_mb: int,
+    proxy: Optional[str],
+    on_progress: Optional[ProgressCallback] = None,
+) -> DownloadResult:
     max_mb = min(max_mb, 45)
     max_bytes = max_mb * 1024 * 1024
 
@@ -218,13 +299,14 @@ def _sync_download(url: str, platform: str, max_mb: int) -> DownloadResult:
     DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
     job_dir = DOWNLOAD_DIR / f"job_{uuid.uuid4().hex[:12]}"
     job_dir.mkdir(parents=True, exist_ok=True)
-
-    proxy = _next_proxy()
-    ydl_opts = _build_ydl_opts(job_dir, max_mb, proxy)
+    ydl_opts = _build_ydl_opts(job_dir, max_mb, proxy, platform, on_progress=on_progress)
 
     try:
+        if on_progress:
+            on_progress("fetching", 0, 0, 0.0)
+
         if platform in ("youtube", "facebook"):
-            with yt_dlp.YoutubeDL({**ydl_opts, "skip_download": True}) as probe_ydl:
+            with yt_dlp.YoutubeDL({**ydl_opts, "skip_download": True, "progress_hooks": []}) as probe_ydl:
                 meta = probe_ydl.extract_info(url, download=False)
                 if not meta:
                     raise UnsupportedOrPrivateError("Could not read video info. Make sure the post is public.")
@@ -255,7 +337,7 @@ def _sync_download(url: str, platform: str, max_mb: int) -> DownloadResult:
                     info = info["entries"][0]
         except yt_dlp.utils.DownloadError:
             if platform == "instagram":
-                fallback = _try_instagram_embed_mp4(url, job_dir, max_bytes, proxy)
+                fallback = _try_instagram_embed_mp4(url, job_dir, max_bytes, proxy, on_progress=on_progress)
                 if fallback is not None:
                     return fallback
             raise
@@ -299,7 +381,7 @@ def _sync_download(url: str, platform: str, max_mb: int) -> DownloadResult:
             raise UnsupportedOrPrivateError(
                 "Only public video posts work, or the platform temporarily rate-limited this request."
             ) from exc
-        raise DownloadError("Failed to download this video. Please check the link and try again.") from exc
+        raise DownloadError(f"Download failed: {str(exc)[:180]}") from exc
     except DownloadError:
         shutil.rmtree(job_dir, ignore_errors=True)
         raise
@@ -308,8 +390,33 @@ def _sync_download(url: str, platform: str, max_mb: int) -> DownloadResult:
         raise DownloadError(f"Unexpected download error: {exc}") from exc
 
 
-async def download_video(url: str, platform: str, max_mb: int = 45) -> DownloadResult:
-    return await asyncio.to_thread(_sync_download, url, platform, max_mb)
+async def download_video(
+    url: str,
+    platform: str,
+    max_mb: int = 45,
+    on_progress: Optional[ProgressCallback] = None,
+) -> DownloadResult:
+    candidates = await _pick_proxy_candidates()
+    last_exc: Optional[Exception] = None
+
+    for proxy in candidates:
+        try:
+            res = await asyncio.to_thread(_sync_download_once, url, platform, max_mb, proxy, on_progress)
+            if proxy:
+                await mark_proxy_ok(proxy)
+            return res
+        except (FileTooLargeError, DurationLimitError):
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if proxy:
+                await record_proxy_fail(proxy)
+                continue
+            raise
+
+    if last_exc:
+        raise last_exc
+    raise DownloadError("Download failed.")
 
 
 def cleanup_job_dir(job_dir: Path) -> None:

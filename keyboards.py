@@ -8,12 +8,10 @@ from config import (
     OWNER_SUPPORT_URL,
     OWNER_SUPPORT_USERNAME,
     REFERRAL_BONUS_DOWNLOADS,
+    YOUTUBE_COOKIES_PATH,
 )
+from proxy_checker import mask_proxy
 
-# Telegram Bot API 9.4+ colored button styles:
-#   "primary" -> Blue
-#   "success" -> Green
-#   "danger"  -> Red
 _SUPPORTS_STYLE = "style" in getattr(InlineKeyboardButton, "model_fields", {})
 
 
@@ -24,7 +22,6 @@ def styled_btn(
     url: Optional[str] = None,
     style: Optional[str] = None,
 ) -> InlineKeyboardButton:
-    """Create a colored InlineKeyboardButton when supported by aiogram/Bot API, with safe fallback."""
     kwargs = {"text": text}
     if callback_data is not None:
         kwargs["callback_data"] = callback_data
@@ -58,12 +55,23 @@ def start_keyboard(is_owner: bool = False) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def deleted_notice_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                styled_btn("🎬 Download Again", callback_data="menu:download", style="success"),
+                styled_btn("📊 My Status", callback_data="menu:status", style="primary"),
+            ]
+        ]
+    )
+
+
 def platform_keyboard(settings: dict[str, str]) -> InlineKeyboardMarkup:
     buttons = []
     if settings.get("plat_instagram", "1") == "1":
         buttons.append(styled_btn("📸 Instagram", callback_data="pick:instagram", style="primary"))
     if settings.get("plat_youtube", "1") == "1":
-        buttons.append(styled_btn("▶️ YT Shorts", callback_data="pick:youtube", style="danger"))
+        buttons.append(styled_btn("▶️ YT Shorts (480p)", callback_data="pick:youtube", style="danger"))
     if settings.get("plat_facebook", "1") == "1":
         buttons.append(styled_btn("📘 Facebook (≤5m)", callback_data="pick:facebook", style="primary"))
     if settings.get("plat_pinterest", "1") == "1":
@@ -205,6 +213,8 @@ def force_sub_keyboard(unjoined: list[tuple[str, str, str]]) -> InlineKeyboardMa
 def admin_home_keyboard(settings: dict[str, str]) -> InlineKeyboardMarkup:
     maint = settings.get("maintenance_mode", "0") == "1"
     fsub = settings.get("force_sub_enabled", "1") == "1"
+    px_on = settings.get("proxies_enabled", "1") == "1"
+    has_ytc = YOUTUBE_COOKIES_PATH.is_file() and YOUTUBE_COOKIES_PATH.stat().st_size > 0
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -217,11 +227,27 @@ def admin_home_keyboard(settings: dict[str, str]) -> InlineKeyboardMarkup:
                     callback_data="adm:fsub",
                     style="success" if fsub else "danger",
                 ),
-                styled_btn("🧩 Platforms", callback_data="adm:platforms", style="primary"),
+                styled_btn(
+                    f"🌐 Proxies: {'ON' if px_on else 'OFF'}",
+                    callback_data="adm:proxies",
+                    style="success" if px_on else "danger",
+                ),
             ],
             [
+                styled_btn(
+                    f"🍪 YT Cookies: {'SET' if has_ytc else 'NONE'}",
+                    callback_data="adm:ytcookies",
+                    style="success" if has_ytc else "danger",
+                ),
+                styled_btn("🖼 Delete Banner", callback_data="adm:delimg", style="primary"),
+            ],
+            [
+                styled_btn("🧩 Platforms", callback_data="adm:platforms", style="primary"),
                 styled_btn("⚙️ Limits & Timer", callback_data="adm:settings", style="primary"),
+            ],
+            [
                 styled_btn("👤 Users / Credits", callback_data="adm:users", style="danger"),
+                styled_btn("🧹 Clean Disk", callback_data="adm:clean_disk", style="success"),
             ],
             [
                 styled_btn(
@@ -229,11 +255,52 @@ def admin_home_keyboard(settings: dict[str, str]) -> InlineKeyboardMarkup:
                     callback_data="adm:toggle_maint",
                     style="danger" if maint else "success",
                 ),
-                styled_btn("🧹 Clean Disk", callback_data="adm:clean_disk", style="success"),
+                styled_btn("🏠 User Menu", callback_data="menu:home", style="primary"),
             ],
-            [styled_btn("🏠 User Main Menu", callback_data="menu:home", style="primary")],
         ]
     )
+
+
+def admin_yt_cookies_keyboard(has_cookies: bool) -> InlineKeyboardMarkup:
+    rows = [[styled_btn("➕ Add / Update YT Cookies", callback_data="adm:ytc_add", style="success")]]
+    if has_cookies:
+        rows.append([styled_btn("🗑 Remove YT Cookies", callback_data="adm:ytc_del", style="danger")])
+    rows.append([styled_btn("⬅️ Back to Owner Panel", callback_data="adm:home", style="primary")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_delimg_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [styled_btn("📤 Upload Custom Delete Image", callback_data="adm:delimg_set", style="success")],
+            [styled_btn("♻️ Reset to Default Banner", callback_data="adm:delimg_reset", style="danger")],
+            [styled_btn("⬅️ Back to Owner Panel", callback_data="adm:home", style="primary")],
+        ]
+    )
+
+
+def admin_proxies_keyboard(proxies: list[dict], enabled: bool) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            styled_btn(
+                f"🌐 Use Proxies: {'ON' if enabled else 'OFF'}",
+                callback_data="adm:px_toggle",
+                style="success" if enabled else "danger",
+            ),
+            styled_btn("🔍 Check All Now", callback_data="adm:px_check", style="primary"),
+        ],
+        [
+            styled_btn("➕ Add Proxies (DM)", callback_data="adm:px_add", style="success"),
+            styled_btn("🗑 Clear All", callback_data="adm:px_clear", style="danger"),
+        ],
+    ]
+    for idx, p in enumerate(proxies[:8]):
+        label = mask_proxy(p["proxy_url"])[:26]
+        rows.append(
+            [styled_btn(f"🗑 {label} ({p['fail_count']}/3)", callback_data=f"adm:px_del:{idx}", style="danger")]
+        )
+    rows.append([styled_btn("⬅️ Back to Owner Panel", callback_data="adm:home", style="primary")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def admin_stats_keyboard() -> InlineKeyboardMarkup:
@@ -276,11 +343,11 @@ def admin_fsub_keyboard(channels: list[tuple[str, str, str]], enabled: bool) -> 
 
 def admin_platforms_keyboard(settings: dict[str, str]) -> InlineKeyboardMarkup:
     items = [
-        ("instagram", "📸 Instagram"),
-        ("youtube", "▶️ YT Shorts"),
-        ("facebook", "📘 Facebook (≤5m)"),
-        ("pinterest", "📌 Pinterest"),
-        ("snapchat", "👻 Snapchat"),
+        ("instagram", "📸 Instagram (≤720p)"),
+        ("youtube", "▶️ YT Shorts (≤480p)"),
+        ("facebook", "📘 Facebook (≤720p, ≤5m)"),
+        ("pinterest", "📌 Pinterest (≤720p)"),
+        ("snapchat", "👻 Snapchat (≤720p)"),
     ]
     rows = []
     for key, label in items:

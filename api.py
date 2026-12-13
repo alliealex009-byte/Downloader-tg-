@@ -2,6 +2,7 @@
 Optional self-hosted FastAPI endpoint for URL DOWNLOADER BOT.
 Run with: uvicorn api:app --host 0.0.0.0 --port 8080
 """
+from contextlib import asynccontextmanager
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -17,8 +18,17 @@ from downloader import (
     download_video,
     is_regular_youtube_url,
 )
+from storage import close_db, init_db
 
-app = FastAPI(title=f"{BOT_NAME} API")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await init_db()
+    yield
+    await close_db()
+
+
+app = FastAPI(title=f"{BOT_NAME} API", lifespan=lifespan)
 
 
 class ExtractRequest(BaseModel):

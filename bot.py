@@ -2,7 +2,8 @@ import asyncio
 import html
 import logging
 import time
-from typing import Optional
+from pathlib import Path
+from typing import AsyncGenerator, Optional
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -23,13 +24,18 @@ from admin import admin_router, is_owner
 from config import (
     BOT_NAME,
     BOT_TOKEN,
+    DELETED_IMAGE_PATH,
     DOWNLOAD_DIR,
     INITIAL_FORCE_URL,
     MAX_CONCURRENT_DOWNLOADS,
+    OTHER_PLATFORMS_MAX_HEIGHT,
     OWNER_IDS,
     OWNER_SUPPORT_USERNAME,
+    PROXY_CHECK_INTERVAL_SECONDS,
+    PROXY_MAX_FAILS,
     REFERRAL_BONUS_DOWNLOADS,
     USER_COOLDOWN_SECONDS,
+    YOUTUBE_MAX_HEIGHT,
 )
 from downloader import (
     DownloadError,
@@ -41,10 +47,12 @@ from downloader import (
     download_video,
     extract_url,
     is_regular_youtube_url,
+    normalize_cache_key,
     sweep_orphaned_files,
     validate_platform_url,
 )
 from keyboards import (
+    deleted_notice_keyboard,
     force_sub_keyboard,
     help_keyboard,
     limit_reached_keyboard,
@@ -56,19 +64,25 @@ from keyboards import (
     status_keyboard,
     support_keyboard,
 )
+from proxy_checker import check_all_proxies, mask_proxy
 from storage import (
     check_user_can_download,
     close_db,
     consume_download_quota,
     get_all_settings,
+    get_backend_name,
+    get_cached_video,
     get_setting,
     get_user_status,
     init_db,
     is_user_banned,
     list_force_channels,
     pop_due_deletions,
+    purge_expired_cache,
     register_or_update_user,
+    save_cached_video,
     schedule_deletion,
+    set_setting,
 )
 
 logging.basicConfig(
@@ -80,9 +94,7 @@ logger = logging.getLogger("url_downloader_bot")
 user_router = Router()
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 
-# (chat_id, user_id) -> (platform, expires_at)
 pending_selection: dict[tuple[int, int], tuple[str, float]] = {}
-# user_id -> last download timestamp
 user_cooldowns: dict[int, float] = {}
 SELECTION_TTL_SECONDS = 300
 BOT_USERNAME = ""
@@ -96,6 +108,100 @@ PLATFORM_LABELS = {
 }
 
 
+# ---------------- Live Progress Tracker & Upload Streamer ----------------
+
+def _progress_bar(pct: float, width: int = 10) -> str:
+    clamped = max(0.0, min(100.0, pct))
+    filled = int(round((clamped / 100.0) * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _fmt_mb(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+class LiveProgressTracker:
+    """Throttled live status updater (Fetching -> Downloading -> Merging -> Uploading)."""
+
+    def __init__(self, status_msg: Message, platform_label: str, loop: asyncio.AbstractEventLoop):
+        self.status_msg = status_msg
+        self.platform_label = platform_label
+        self.loop = loop
+        self._last_edit = 0.0
+        self._last_text = ""
+        self._last_stage = ""
+        self._pending_task: Optional[asyncio.Task] = None
+
+    def _format_text(self, stage: str, done: int, total: int, speed: float) -> str:
+        if stage == "fetching":
+            return f"🔎 <b>Getting video info</b> from {self.platform_label}..."
+        if stage == "downloading":
+            if total > 0:
+                pct = (done / total) * 100.0
+                bar = _progress_bar(pct)
+                spd = f" • {_fmt_mb(int(speed))}/s" if speed > 0 else ""
+                return (
+                    f"⬇️ <b>Downloading</b> ({self.platform_label})\n"
+                    f"<code>[{bar}] {pct:4.0f}%</code>\n"
+                    f"📦 {_fmt_mb(done)} / {_fmt_mb(total)}{spd}"
+                )
+            return f"⬇️ <b>Downloading</b> ({self.platform_label})\n📦 {_fmt_mb(done)} received..."
+        if stage == "merging":
+            return f"⚙️ <b>Processing & merging</b> ({self.platform_label})..."
+        if stage == "uploading":
+            if total > 0:
+                pct = (done / total) * 100.0
+                bar = _progress_bar(pct)
+                return (
+                    f"📤 <b>Uploading to Telegram</b> ({self.platform_label})\n"
+                    f"<code>[{bar}] {pct:4.0f}%</code>\n"
+                    f"📦 {_fmt_mb(done)} / {_fmt_mb(total)}"
+                )
+            return f"📤 <b>Uploading to Telegram</b> ({self.platform_label})..."
+        return f"⏳ Working on {self.platform_label}..."
+
+    def update_from_thread(self, stage: str, done: int, total: int, speed: float = 0.0) -> None:
+        now = time.monotonic()
+        stage_changed = stage != self._last_stage
+        if not stage_changed and (now - self._last_edit) < 1.6:
+            return
+        text = self._format_text(stage, done, total, speed)
+        if text == self._last_text:
+            return
+        self._last_stage = stage
+        self._last_edit = now
+        self._last_text = text
+        self.loop.call_soon_threadsafe(self._schedule_edit, text)
+
+    def _schedule_edit(self, text: str) -> None:
+        if self._pending_task and not self._pending_task.done():
+            return
+        self._pending_task = self.loop.create_task(self._safe_edit(text))
+
+    async def _safe_edit(self, text: str) -> None:
+        try:
+            await self.status_msg.edit_text(text)
+        except Exception:
+            pass
+
+
+class ProgressFSInputFile(FSInputFile):
+    """Streams local file chunks to Telegram while reporting live upload progress."""
+
+    def __init__(self, path: Path, tracker: LiveProgressTracker, total_size: int):
+        super().__init__(path=path)
+        self._tracker = tracker
+        self._total_size = total_size
+
+    async def read(self, bot: Bot) -> AsyncGenerator[bytes, None]:
+        sent = 0
+        self._tracker.update_from_thread("uploading", 0, self._total_size, 0.0)
+        async for chunk in super().read(bot):
+            sent += len(chunk)
+            self._tracker.update_from_thread("uploading", sent, self._total_size, 0.0)
+            yield chunk
+
+
 def _referral_link(user_id: int) -> str:
     return f"https://t.me/{BOT_USERNAME}?start=ref_{user_id}"
 
@@ -106,7 +212,7 @@ async def register_bot_commands(bot: Bot) -> None:
         BotCommand(command="download", description="Download video from supported apps"),
         BotCommand(command="status", description="Check daily quota & bonus credits"),
         BotCommand(command="refer", description="Invite friends (+15 bonus videos each)"),
-        BotCommand(command="platforms", description="Supported platforms & duration rules"),
+        BotCommand(command="platforms", description="Supported platforms & resolution caps"),
         BotCommand(command="help", description="How to use, commands & limits"),
         BotCommand(command="support", description="Contact owner support"),
     ]
@@ -115,11 +221,13 @@ async def register_bot_commands(bot: Bot) -> None:
     owner_commands = user_commands + [
         BotCommand(command="admin", description="Open Owner Control Panel"),
         BotCommand(command="stats", description="Live bot & server health dashboard"),
+        BotCommand(command="proxies", description="Manage & auto-check proxy pool"),
+        BotCommand(command="ytcookies", description="Add or remove YouTube cookies"),
         BotCommand(command="broadcast", description="Broadcast message to all users"),
         BotCommand(command="fsub", description="Manage Force-Join channels"),
         BotCommand(command="settings", description="Live limits & auto-delete settings"),
         BotCommand(command="users", description="Ban, unban, lookup & add bonus credits"),
-        BotCommand(command="cleandisk", description="Clean temporary downloads"),
+        BotCommand(command="cleandisk", description="Clean temporary downloads & expired cache"),
     ]
     for oid in OWNER_IDS:
         try:
@@ -211,7 +319,7 @@ async def _check_access(message: Message, bot: Bot, referred_by: Optional[int] =
     return True
 
 
-# ---------------- Shared Screen Builders (Commands + Sub-Menus) ----------------
+# ---------------- Shared Screen Builders ----------------
 
 async def _welcome_text(first_name: str) -> str:
     settings = await get_all_settings()
@@ -221,16 +329,16 @@ async def _welcome_text(first_name: str) -> str:
     safe_name = html.escape(first_name or "there")
     return (
         f"⚡ <b>Welcome to {BOT_NAME}, {safe_name}!</b>\n\n"
-        "Download public videos in the best quality in one tap:\n"
-        "📸 <b>Instagram</b> — Reels & public videos\n"
-        "▶️ <b>YouTube</b> — Shorts only\n"
-        "📘 <b>Facebook</b> — Reels & videos (up to 5 min)\n"
-        "📌 <b>Pinterest</b> — Video pins\n"
-        "👻 <b>Snapchat</b> — Public Spotlight videos\n\n"
-        f"🎁 <b>Free Quota:</b> {daily} free videos/day + <b>+{REFERRAL_BONUS_DOWNLOADS} bonus videos</b> per referral (all platforms)\n"
+        "Download public videos fast with live progress & 72h instant cache:\n"
+        f"📸 <b>Instagram</b> — Reels & videos (up to {OTHER_PLATFORMS_MAX_HEIGHT}p)\n"
+        f"▶️ <b>YouTube</b> — Shorts only (up to {YOUTUBE_MAX_HEIGHT}p)\n"
+        f"📘 <b>Facebook</b> — Reels & videos ≤ 5 min (up to {OTHER_PLATFORMS_MAX_HEIGHT}p)\n"
+        f"📌 <b>Pinterest</b> — Video pins (up to {OTHER_PLATFORMS_MAX_HEIGHT}p)\n"
+        f"👻 <b>Snapchat</b> — Spotlight & public videos (up to {OTHER_PLATFORMS_MAX_HEIGHT}p)\n\n"
+        f"🎁 <b>Free Quota:</b> {daily} free videos/day + <b>+{REFERRAL_BONUS_DOWNLOADS} bonus videos</b> per referral\n"
         f"📦 <b>Max Size:</b> {max_mb} MB | ⏱ <b>Auto-Delete:</b> {del_min} min\n"
         f"💬 <b>Support:</b> {OWNER_SUPPORT_USERNAME}\n\n"
-        "Use the menu buttons below, run /download, or paste any supported link directly!"
+        "Tap a button below, send /download, or paste any supported link directly!"
     )
 
 
@@ -283,12 +391,12 @@ async def _platforms_text() -> str:
 
     return (
         f"🧩 <b>{BOT_NAME} — Supported Platforms</b>\n\n"
-        f"• 📸 <b>Instagram</b> ({_tag('instagram')}) — Public Reels & videos\n"
-        f"• ▶️ <b>YouTube Shorts</b> ({_tag('youtube')}) — <code>/shorts/</code> only (long videos blocked)\n"
-        f"• 📘 <b>Facebook</b> ({_tag('facebook')}) — Reels & videos up to <b>5 minutes</b>\n"
-        f"• 📌 <b>Pinterest</b> ({_tag('pinterest')}) — Public video pins\n"
-        f"• 👻 <b>Snapchat</b> ({_tag('snapchat')}) — Public Spotlight videos\n\n"
-        f"📦 <b>Max File Size:</b> {max_mb} MB | 💎 Public posts only"
+        f"• 📸 <b>Instagram</b> ({_tag('instagram')}) — Public Reels & videos (≤ {OTHER_PLATFORMS_MAX_HEIGHT}p)\n"
+        f"• ▶️ <b>YouTube Shorts</b> ({_tag('youtube')}) — <code>/shorts/</code> only (≤ {YOUTUBE_MAX_HEIGHT}p)\n"
+        f"• 📘 <b>Facebook</b> ({_tag('facebook')}) — Reels & videos ≤ 5 min (≤ {OTHER_PLATFORMS_MAX_HEIGHT}p)\n"
+        f"• 📌 <b>Pinterest</b> ({_tag('pinterest')}) — Public video pins (≤ {OTHER_PLATFORMS_MAX_HEIGHT}p)\n"
+        f"• 👻 <b>Snapchat</b> ({_tag('snapchat')}) — Spotlight & public links (≤ {OTHER_PLATFORMS_MAX_HEIGHT}p)\n\n"
+        f"📦 <b>Max Size:</b> {max_mb} MB | ⚡ <b>72h Instant Cache</b> | 💎 Public posts only"
     )
 
 
@@ -304,13 +412,13 @@ async def _help_text() -> str:
         "• /download — Pick a platform or <code>/download &lt;url&gt;</code>\n"
         "• /status — View your daily quota & bonus credits\n"
         "• /refer — Get your +15 referral link\n"
-        "• /platforms — Check active platforms & duration rules\n"
+        "• /platforms — Check active platforms & resolution caps\n"
         "• /support — Contact owner support\n\n"
         "<b>Rules & Limits:</b>\n"
         f"• Free daily quota: <b>{daily} videos/day</b> + <b>+{REFERRAL_BONUS_DOWNLOADS}</b> per referral\n"
-        f"• Max size: <b>{max_mb} MB</b> | Auto-delete: <b>{del_min} minutes</b>\n"
-        "• YouTube: <b>Shorts only</b> | Facebook: <b>≤ 5 minutes</b>\n"
-        f"• Works in DMs & groups | Support: {OWNER_SUPPORT_USERNAME}"
+        f"• Quality caps: YouTube <b>≤ {YOUTUBE_MAX_HEIGHT}p</b> | Others <b>≤ {OTHER_PLATFORMS_MAX_HEIGHT}p</b>\n"
+        f"• Max size: <b>{max_mb} MB</b> | Auto-delete: <b>{del_min} min</b> | Cache: <b>72 hours</b>\n"
+        f"• Support: {OWNER_SUPPORT_USERNAME}"
     )
 
 
@@ -410,12 +518,14 @@ async def cb_menu_home(callback: CallbackQuery) -> None:
         return
     await callback.answer()
     text = await _welcome_text(callback.from_user.first_name or "there")
-    try:
-        await callback.message.edit_text(
-            text, reply_markup=start_keyboard(is_owner=is_owner(callback.from_user.id))
-        )
-    except TelegramBadRequest:
-        pass
+    kb = start_keyboard(is_owner=is_owner(callback.from_user.id))
+    if callback.message.photo:
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:
+            pass
 
 
 @user_router.callback_query(F.data == "menu:download")
@@ -425,19 +535,21 @@ async def cb_menu_download(callback: CallbackQuery, bot: Bot) -> None:
     unjoined = await get_unjoined_channels(bot, callback.from_user.id)
     if unjoined:
         await callback.answer("Please join the required channel(s) first.", show_alert=True)
-        await callback.message.edit_text(
+        await callback.message.answer(
             "🔒 Please join our channel(s) first:", reply_markup=force_sub_keyboard(unjoined)
         )
         return
     settings = await get_all_settings()
     await callback.answer()
-    try:
-        await callback.message.edit_text(
-            "👇 <b>Choose a platform to download from:</b>",
-            reply_markup=platform_keyboard(settings),
-        )
-    except TelegramBadRequest:
-        pass
+    text = "👇 <b>Choose a platform to download from:</b>"
+    kb = platform_keyboard(settings)
+    if callback.message.photo:
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:
+            pass
 
 
 @user_router.callback_query(F.data == "menu:status")
@@ -446,12 +558,15 @@ async def cb_menu_status(callback: CallbackQuery) -> None:
         return
     uid = callback.from_user.id
     await callback.answer("Status refreshed!")
-    try:
-        await callback.message.edit_text(
-            await _status_text(uid), reply_markup=status_keyboard(_referral_link(uid))
-        )
-    except TelegramBadRequest:
-        pass
+    text = await _status_text(uid)
+    kb = status_keyboard(_referral_link(uid))
+    if callback.message.photo:
+        await callback.message.answer(text, reply_markup=kb)
+    else:
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:
+            pass
 
 
 @user_router.callback_query(F.data == "menu:refer")
@@ -559,16 +674,19 @@ async def cb_pick_platform(callback: CallbackQuery, bot: Bot) -> None:
 
     _set_pending(callback.message.chat.id, callback.from_user.id, platform)
     max_mb = settings.get("max_filesize_mb", "45")
+    cap_p = YOUTUBE_MAX_HEIGHT if platform == "youtube" else OTHER_PLATFORMS_MAX_HEIGHT
     extra = ""
     if platform == "youtube":
         extra = " (Shorts links only)"
     elif platform == "facebook":
         extra = " (max 5 minutes length)"
+    elif platform == "snapchat":
+        extra = " (public Spotlight / Story links)"
 
     await callback.answer(f"Selected {PLATFORM_LABELS[platform]}")
     await callback.message.edit_text(
         f"{PLATFORM_LABELS[platform]} selected!\n\n"
-        f"Send your public link now{extra} — max <b>{max_mb} MB</b>.",
+        f"Send your public link now{extra} — max <b>{cap_p}p / {max_mb} MB</b>.",
         reply_markup=selected_platform_keyboard(),
     )
 
@@ -649,27 +767,69 @@ async def process_download(message: Message, url: str, platform: str, settings: 
 
     max_mb = min(int(settings.get("max_filesize_mb", "45")), 45)
     del_seconds = int(settings.get("auto_delete_seconds", "300"))
+    del_mins = del_seconds // 60
+    plat_label = PLATFORM_LABELS[platform]
+    credit_note = " (used 1 referral credit)" if use_bonus else ""
 
-    status_msg = await message.reply(f"⏳ Downloading from {PLATFORM_LABELS[platform]}...")
+    cache_key = normalize_cache_key(url, platform)
+    cached = await get_cached_video(cache_key)
 
+    # -------- 1. Instant 72-Hour Cache Hit --------
+    if cached:
+        status_msg = await message.reply(f"⚡ <b>Found in 72h Cache!</b> Sending {plat_label} video...")
+        try:
+            size_mb = cached["filesize"] / (1024 * 1024) if cached["filesize"] else 0.0
+            size_str = f" ({size_mb:.1f} MB)" if size_mb > 0 else ""
+            caption = (
+                f"🎬 <b>{plat_label}</b>{size_str} • ⚡ <i>Instant Cache</i>{credit_note}\n"
+                f"⚠️ <i>Auto-deletes in {del_mins} minutes — save it right away!</i>\n"
+                f"⚡ Powered by <b>{BOT_NAME}</b>"
+            )
+            sent = await message.reply_video(
+                video=cached["file_id"],
+                caption=caption,
+                duration=cached["duration"],
+                width=cached["width"],
+                height=cached["height"],
+                supports_streaming=True,
+            )
+            await consume_download_quota(uid, platform, use_bonus=use_bonus)
+            await schedule_deletion(sent.chat.id, sent.message_id, platform, del_seconds)
+            try:
+                await status_msg.delete()
+            except TelegramBadRequest:
+                pass
+            return
+        except TelegramBadRequest:
+            # Stale file_id fallback -> re-download fresh
+            await status_msg.edit_text(f"🔎 <b>Getting video info</b> from {plat_label}...")
+    else:
+        status_msg = await message.reply(f"🔎 <b>Getting video info</b> from {plat_label}...")
+
+    # -------- 2. Live Download & Upload --------
+    loop = asyncio.get_running_loop()
+    tracker = LiveProgressTracker(status_msg, plat_label, loop)
     result = None
+
     try:
         async with download_semaphore:
-            result = await download_video(url, platform, max_mb=max_mb)
-
-        await status_msg.edit_text("📤 Uploading video...")
+            result = await download_video(
+                url,
+                platform,
+                max_mb=max_mb,
+                on_progress=tracker.update_from_thread,
+            )
 
         size_mb = result.filesize / (1024 * 1024)
-        del_mins = del_seconds // 60
-        credit_note = " (used 1 referral credit)" if use_bonus else ""
         caption = (
-            f"🎬 <b>{PLATFORM_LABELS[platform]}</b> ({size_mb:.1f} MB){credit_note}\n"
+            f"🎬 <b>{plat_label}</b> ({size_mb:.1f} MB){credit_note}\n"
             f"⚠️ <i>Auto-deletes in {del_mins} minutes — save it right away!</i>\n"
             f"⚡ Powered by <b>{BOT_NAME}</b>"
         )
 
+        upload_file = ProgressFSInputFile(result.file_path, tracker, result.filesize)
         sent = await message.reply_video(
-            video=FSInputFile(result.file_path),
+            video=upload_file,
             caption=caption,
             duration=result.duration,
             width=result.width,
@@ -677,8 +837,20 @@ async def process_download(message: Message, url: str, platform: str, settings: 
             supports_streaming=True,
         )
 
+        # Save Telegram file_id in 72-hour cache (0 bytes disk usage!)
+        if sent.video and sent.video.file_id:
+            await save_cached_video(
+                cache_key=cache_key,
+                platform=platform,
+                file_id=sent.video.file_id,
+                filesize=result.filesize,
+                duration=result.duration,
+                width=result.width,
+                height=result.height,
+            )
+
         await consume_download_quota(uid, platform, use_bonus=use_bonus)
-        await schedule_deletion(sent.chat.id, sent.message_id, del_seconds)
+        await schedule_deletion(sent.chat.id, sent.message_id, platform, del_seconds)
         try:
             await status_msg.delete()
         except TelegramBadRequest:
@@ -698,24 +870,91 @@ async def process_download(message: Message, url: str, platform: str, settings: 
             cleanup_job_dir(result.job_dir)
 
 
+async def _send_deleted_notice(bot: Bot, chat_id: int, platform: str) -> None:
+    del_mins = int(await get_setting("auto_delete_seconds") or "300") // 60
+    plat_label = PLATFORM_LABELS.get(platform, "🎬 Video")
+    caption = (
+        f"🗑 <b>Video Auto-Deleted</b>\n\n"
+        f"Your <b>{plat_label}</b> video was automatically deleted after <b>{del_mins} minutes</b>.\n"
+        f"⚡ Need it again? Just resend the link — it stays in our <b>72-hour cache</b> for instant re-download!"
+    )
+    kb = deleted_notice_keyboard()
+
+    cached_img_id = await get_setting("deleted_image_file_id")
+    try:
+        if cached_img_id:
+            await bot.send_photo(chat_id=chat_id, photo=cached_img_id, caption=caption, reply_markup=kb)
+            return
+        if DELETED_IMAGE_PATH.is_file():
+            sent = await bot.send_photo(
+                chat_id=chat_id,
+                photo=FSInputFile(DELETED_IMAGE_PATH),
+                caption=caption,
+                reply_markup=kb,
+            )
+            if sent.photo:
+                await set_setting("deleted_image_file_id", sent.photo[-1].file_id)
+            return
+        await bot.send_message(chat_id=chat_id, text=caption, reply_markup=kb)
+    except (TelegramBadRequest, TelegramForbiddenError):
+        # Fallback if cached photo ID expired or user blocked bot
+        if cached_img_id and DELETED_IMAGE_PATH.is_file():
+            try:
+                sent = await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=FSInputFile(DELETED_IMAGE_PATH),
+                    caption=caption,
+                    reply_markup=kb,
+                )
+                if sent.photo:
+                    await set_setting("deleted_image_file_id", sent.photo[-1].file_id)
+            except Exception:
+                pass
+
+
 async def background_worker(bot: Bot) -> None:
-    """Deletes expired Telegram videos and sweeps orphaned temp files."""
+    """Handles 5-min auto-delete (+ deleted banner notice), 72h cache cleanup, disk sweep, and auto-proxy checks."""
     last_sweep = 0.0
+    last_proxy_check = 0.0
     while True:
         try:
             due = await pop_due_deletions(limit=50)
-            for chat_id, message_id in due:
+            for chat_id, message_id, platform in due:
+                deleted_ok = False
                 try:
                     await bot.delete_message(chat_id=chat_id, message_id=message_id)
+                    deleted_ok = True
                 except (TelegramBadRequest, TelegramForbiddenError):
                     pass
+                if deleted_ok:
+                    await _send_deleted_notice(bot, chat_id, platform)
 
             now = time.time()
             if now - last_sweep >= 300:
                 removed = sweep_orphaned_files(max_age_seconds=600)
-                if removed:
-                    logger.info("Swept %d orphaned temp items.", removed)
+                expired = await purge_expired_cache()
+                if removed or expired:
+                    logger.info("Maintenance: swept %d temp items, purged %d expired cache.", removed, expired)
                 last_sweep = now
+
+            if now - last_proxy_check >= PROXY_CHECK_INTERVAL_SECONDS:
+                last_proxy_check = now
+                if (await get_setting("proxies_enabled")) == "1":
+                    summary = await check_all_proxies()
+                    if summary["removed"]:
+                        removed_text = "\n".join(
+                            f"• <code>{html.escape(mask_proxy(px))}</code>" for px in summary["removed"]
+                        )
+                        notice = (
+                            f"🗑 <b>Auto-Removed Dead Proxies (≥{PROXY_MAX_FAILS} fails)</b>\n"
+                            f"{removed_text}\n\n"
+                            f"Remaining working: <b>{summary['ok']}</b>"
+                        )
+                        for oid in OWNER_IDS:
+                            try:
+                                await bot.send_message(chat_id=oid, text=notice)
+                            except Exception:
+                                pass
         except Exception as exc:
             logger.exception("Background worker error: %s", exc)
 
@@ -740,7 +979,14 @@ async def main() -> None:
     dp.include_router(user_router)
 
     worker_task = asyncio.create_task(background_worker(bot))
-    logger.info("%s (@%s) started | concurrency=%d", BOT_NAME, BOT_USERNAME, MAX_CONCURRENT_DOWNLOADS)
+    logger.info(
+        "%s (@%s) started | db=%s | yt<=%dp | other<=%dp | cache=72h",
+        BOT_NAME,
+        BOT_USERNAME,
+        get_backend_name(),
+        YOUTUBE_MAX_HEIGHT,
+        OTHER_PLATFORMS_MAX_HEIGHT,
+    )
     try:
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
